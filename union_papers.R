@@ -152,56 +152,32 @@ scrape_iza_paper = function(paper_url) {
       # Extract paper number from URL or page
       paper_id = str_extract(paper_url, "dp/(\\d+)/", group = 1)
 
-      # Extract title - it's in h2 or div.title, includes paper number
-      title_raw = page |>
-        html_element("h2") |>
-        html_text2()
+      title = page |>
+        html_element("meta[property='og:title']") |>
+        html_attr("content") |>
+        str_squish()
 
-      # Remove "IZA DP No. XXXXX: " prefix from title
-      title = str_replace(title_raw, "^IZA DP No\\.\\s+\\d+:\\s*", "")
-
-      # Extract authors - they're in a div.authors element
-      authors = page |>
-        html_element("div.authors") |>
-        html_text2() |>
-        str_replace_all(",", ";") # Convert commas to semicolons for consistency
-
-      # Extract publication date - look for text like "October 2025" or "IZA DP No. 18234"
-      # The date is typically in a span or div near the top
-      date_text = page |>
-        html_elements("p") |>
-        html_text2() |>
-        str_subset(
-          "(January|February|March|April|May|June|July|August|September|October|November|December)\\s+\\d{4}"
+      # The paper's details are consecutive blocks in the main section:
+      # number and date, title, authors, abstract
+      blocks = page |>
+        html_element(
+          xpath = "//section[contains(., 'IZA Discussion Paper No.')]"
         ) |>
-        head(1)
+        html_elements("div.flex-1 > div > div")
 
-      # Parse the date - extract month and year
-      if (length(date_text) > 0) {
-        date_parsed = str_extract(
-          date_text,
-          "(January|February|March|April|May|June|July|August|September|October|November|December)\\s+\\d{4}"
-        )
-        publication_date = parse_date_time(date_parsed, orders = "BY")
-      } else {
-        publication_date = NA
-      }
+      # Convert commas to semicolons for consistency
+      authors = html_text2(blocks[3]) |>
+        str_replace_all(",", ";")
 
-      # Extract abstract - it's typically the second paragraph
-      all_paragraphs = page |>
-        html_elements("p") |>
-        html_text2()
+      # Dates only have a month and year, like "October 2025"
+      publication_date = html_text2(blocks[1]) |>
+        str_extract(paste0("(", paste(month.name, collapse = "|"), ")\\s+\\d{4}")) |>
+        parse_date_time(orders = "BY", quiet = TRUE)
 
-      # Filter for content paragraphs (usually starts with capital, has good length)
-      content_paragraphs = all_paragraphs[nchar(all_paragraphs) > 100]
-
-      # The abstract is usually the first substantial paragraph
-      if (length(content_paragraphs) > 0) {
-        abstract = content_paragraphs[1] |>
-          str_squish()
-      } else {
-        abstract = NA_character_
-      }
+      abstract = page |>
+        html_element("div.cms-richtext") |>
+        html_text2() |>
+        str_squish()
 
       tibble(
         openalex_id = paste0("iza", paper_id),
@@ -218,6 +194,40 @@ scrape_iza_paper = function(paper_url) {
       NULL
     }
   )
+}
+
+# Get paper links from one IZA listing page, retrying if the site is unavailable
+# or returns a page without papers. Returns an empty vector if all attempts fail.
+fetch_iza_links = function(search_url, max_attempts = 3, retry_delay = 30) {
+  for (attempt in seq_len(max_attempts)) {
+    paper_links = tryCatch(
+      read_html(search_url) |>
+        html_elements("a[href*='/publications/dp/']") |>
+        html_attr("href") |>
+        str_subset("/publications/dp/\\d+/") |>
+        unique(),
+      error = function(e) {
+        message(paste("Error fetching", search_url, ":", conditionMessage(e)))
+        character()
+      }
+    )
+
+    if (length(paper_links) > 0) {
+      # Convert relative URLs to absolute (only if they start with /)
+      return(if_else(
+        str_starts(paper_links, "/"),
+        paste0("https://www.iza.org", paper_links),
+        paper_links
+      ))
+    }
+
+    message(paste("No IZA links on attempt", attempt, "of", max_attempts))
+    if (attempt < max_attempts) {
+      Sys.sleep(retry_delay)
+    }
+  }
+
+  character()
 }
 
 iza_fetch = function(
@@ -239,38 +249,17 @@ iza_fetch = function(
 
     message(paste("Fetching IZA papers page", page_num, "..."))
 
-    tryCatch(
-      {
-        page = read_html(search_url)
+    paper_links = fetch_iza_links(search_url)
 
-        # Extract all paper links
-        paper_links = page |>
-          html_elements("a[href*='/publications/dp/']") |>
-          html_attr("href") |>
-          str_subset("/publications/dp/\\d+/") |>
-          unique()
+    if (length(paper_links) == 0) {
+      message("No papers found on this page, stopping pagination.")
+      break
+    }
 
-        if (length(paper_links) == 0) {
-          message("No more papers found, stopping pagination.")
-          break
-        }
+    all_paper_links = c(all_paper_links, paper_links)
 
-        # Convert relative URLs to absolute (only if they start with /)
-        paper_links = ifelse(
-          str_starts(paper_links, "/"),
-          paste0("https://www.iza.org", paper_links),
-          paper_links
-        )
-        all_paper_links = c(all_paper_links, paper_links)
-
-        # Be polite - wait between page requests
-        Sys.sleep(1)
-      },
-      error = function(e) {
-        message(paste("Error fetching page", page_num, ":", e$message))
-        break
-      }
-    )
+    # Be polite - wait between page requests
+    Sys.sleep(1)
   }
 
   # Remove duplicates
@@ -323,9 +312,25 @@ iza_fetch = function(
     }
   }
 
+  # Don't fail the whole update when IZA is down or its page layout changes,
+  # but flag it in GitHub Actions
+  if (all(is.na(map_vec(compact(papers_list), \(x) x$publication_date)))) {
+    message("::warning::No usable IZA papers retrieved; continuing without IZA")
+  }
+
+  # Start from an empty table so the expected columns exist even with no papers
+  empty_papers = tibble(
+    openalex_id = character(),
+    title = character(),
+    authors = character(),
+    publication_date = as.Date(character()),
+    abstract = character(),
+    journal = character(),
+    doi = character()
+  )
+
   # Combine and filter by date range
-  papers = papers_list |>
-    bind_rows() |>
+  papers = bind_rows(empty_papers, papers_list) |>
     filter(
       !is.na(publication_date),
       publication_date >= ymd(from_publication_date),
@@ -481,7 +486,8 @@ papers_from_oa = oa_fetch(
 # will only search the last two months
 iza_search_query = "union"
 iza_to_date = Sys.Date()
-iza_from_date = as.Date(iza_to_date) - months(2)
+# %m-% avoids invalid dates, like two months before August 31
+iza_from_date = as.Date(iza_to_date) %m-% months(2)
 papers_from_iza = iza_fetch(
   iza_from_date,
   iza_to_date,
